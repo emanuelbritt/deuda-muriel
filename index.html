@@ -135,7 +135,7 @@
   .estado-sync { font-weight: 600; }
   .sync-ok { color: #1F7A5C; }
   .sync-off { color: #C97E12; }
-</style>
+[hidden]{display:none!important}</style>
 </head>
 <body>
 
@@ -143,11 +143,12 @@
 <div class="pantalla oculto" id="pantallaClave">
   <div class="icono">🔑</div>
   <h2>Clave de sincronización</h2>
-  <p>Escribe la clave de tu libreta. Si es la primera vez, inventa una (mínimo 8 caracteres) y usa <strong>la misma</strong> en el otro celular para compartir los datos.</p>
+  <p>Para compartir la deuda, ingresa la clave vigente y pulsa Vincular. Crea una libreta solo para una deuda nueva.</p>
   <div class="caja">
     <input type="password" id="inputClave" placeholder="Tu clave secreta" autocomplete="off">
     <p class="error" id="errorClave"></p>
-    <button class="btn-primario" id="btnConectar">Conectar</button>
+    <button class="btn-primario" id="btnConectar">Vincular y editar</button>
+    <button class="btn-enlace" id="crear">Crear otra libreta</button>
   </div>
 </div>
 
@@ -254,7 +255,17 @@
 <section class="card">
   <div class="card-titulo">Ajustes</div>
   <button class="btn-secundario" id="btnAjusteBio"></button>
-  <button class="btn-peligro" id="btnCambiarClave">Desconectar esta libreta (cambiar clave)</button>
+  <button class="btn-secundario" id="backup">Descargar copia de seguridad</button>
+  <details id="admin" hidden>
+    <summary style="padding:16px 0;font-weight:bold">Cambiar clave de acceso</summary>
+    <p>Los celulares vinculados seguirán viendo y editando esta deuda. La clave anterior dejará de servir para entrar.</p>
+    <label>Nueva clave · mínimo 8 caracteres<input type="password" class="input" id="nueva" maxlength="128" autocomplete="new-password"></label>
+    <label>Repite la clave<input type="password" class="input" id="repetir" autocomplete="new-password"></label>
+    <label>Pista opcional para este celular<input class="input" id="pista" maxlength="80" placeholder="Evita escribir la clave"></label>
+    <button class="btn-primario" id="rotar">Confirmar con huella o Face ID</button>
+    <p id="mensaje" role="status"></p>
+  </details>
+  <button class="btn-peligro" hidden id="btnCambiarClave">Desvincular este celular</button>
 </section>
 
 <footer>
@@ -269,7 +280,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
 import {
   initializeFirestore, persistentLocalCache,
-  doc, getDoc, setDoc, onSnapshot
+  doc, getDocFromServer, setDoc, onSnapshot
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -281,6 +292,8 @@ const firebaseConfig = {
   appId: "1:761006717431:web:8680863de098857569d6f2"
 };
 
+import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/11.0.1/firebase-auth.js";
+import {getFunctions,httpsCallable} from "https://www.gstatic.com/firebasejs/11.0.1/firebase-functions.js";
 const app = initializeApp(firebaseConfig);
 const db = initializeFirestore(app, { localCache: persistentLocalCache() });
 
@@ -384,7 +397,9 @@ function calcular() {
 // ═══════════════════════════════════════════════════════════════
 // GUARDADO: local + Firebase
 // ═══════════════════════════════════════════════════════════════
+let revision=0, pendiente=false;
 function guardar() {
+  pendiente=true;
   estado.updatedAt = Date.now();
   try { localStorage.setItem(K_DATOS, JSON.stringify(estado)); } catch(e) {}
   ponerEstadoSync("Guardando…", "sync-off");
@@ -392,10 +407,14 @@ function guardar() {
   temporizadorGuardar = setTimeout(async () => {
     if (!refDoc) return;
     try {
-      await setDoc(refDoc, estado);
+      bloquearEdicion(true);
+      await setDoc(refDoc, {...estado,revision:revision+1});
+      revision++;
+      pendiente=false;
+      bloquearEdicion(false);
       ponerEstadoSync("Sincronizado ✓", "sync-ok");
     } catch(e) {
-      ponerEstadoSync("Sin conexión — se sincroniza al volver la señal", "sync-off");
+      ponerEstadoSync("No se pudo guardar. Descarga una copia y revisa los cambios del otro celular.", "sync-off");
     }
   }, 800);
 }
@@ -414,38 +433,66 @@ function cargarLocal() {
   } catch(e) {}
 }
 
-async function conectarFirebase(hash) {
-  refDoc = doc(db, "libretas", hash);
-  try {
-    const snap = await getDoc(refDoc);
-    if (snap.exists()) {
-      const remoto = snap.data();
-      if ((remoto.updatedAt || 0) >= (estado.updatedAt || 0)) {
-        aplicarRemoto(remoto);
-      } else {
-        await setDoc(refDoc, estado);
-      }
-    } else {
-      await setDoc(refDoc, estado);
-    }
-    ponerEstadoSync("Sincronizado ✓", "sync-ok");
-  } catch(e) {
-    ponerEstadoSync("Sin conexión — trabajando con datos locales", "sync-off");
-  }
-  if (pararEscucha) pararEscucha();
-  pararEscucha = onSnapshot(refDoc, (snap) => {
-    if (!snap.exists() || snap.metadata.hasPendingWrites) return;
-    const remoto = snap.data();
-    if ((remoto.updatedAt || 0) > (estado.updatedAt || 0)) {
-      aplicarRemoto(remoto);
-      ponerEstadoSync("Sincronizado ✓", "sync-ok");
-    }
-  }, () => {
-    ponerEstadoSync("Sin conexión — trabajando con datos locales", "sync-off");
-  });
+const auth=getAuth(app);
+const invoke=httpsCallable(getFunctions(app),"libreta");
+async function acceso(op,params){
+  await auth.authStateReady();
+  if(!auth.currentUser) await signInAnonymously(auth);
+  return (await invoke({op,...params})).data;
 }
-
+const hintKey=room=>"prestamo:pista:"+room;
+function bloquearEdicion(value){
+  document.querySelectorAll("section input:not(details input),#btnAgregar,#btnReiniciar,.btn-borrar").forEach(el=>el.disabled=value);
+}
+async function conectarFirebase(room,known){
+  bloquearEdicion(true);
+  try {
+    const info=known||await acceso("open",{room});
+    refDoc=doc(db,"libretas",room);
+    const snap=await getDocFromServer(refDoc);
+    if(!snap.exists()) throw Error("No se encontró la libreta.");
+    const remote=snap.data();
+    if(estado.updatedAt>(remote.updatedAt||0)&&confirm("Hay cambios locales más recientes. Acepta para conservarlos y descargar una copia. Cancela para reemplazarlos con los datos de la nube.")){
+      $("backup").click();
+      throw Error("Hay cambios locales más recientes. Descarga la copia antes de continuar.");
+    }
+    aplicarRemoto(remote);
+    $("admin").hidden=!info.owner;
+    $("btnCambiarClave").hidden=info.owner;
+    $("pista").value=localStorage.getItem(hintKey(room))||"";
+    bloquearEdicion(false);
+    ponerEstadoSync("Sincronizado ✓","sync-ok");
+    if(pararEscucha) pararEscucha();
+    pararEscucha=onSnapshot(refDoc,s=>{
+      if(!pendiente && s.exists()&&!s.metadata.hasPendingWrites&&!s.metadata.fromCache&&(s.data().revision||0)>revision) aplicarRemoto(s.data());
+    },()=>{bloquearEdicion(true);ponerEstadoSync("Sin acceso. Recarga para volver a conectar.","sync-off")});
+  } catch(e){
+    ponerEstadoSync(e.message+" · Edición pausada. Recarga para reintentar.","sync-off");
+    if(e.code==="functions/failed-precondition") mostrarSolo("pantallaClave");
+  }
+}
+$("backup").onclick=()=>{
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(estado,null,2)],{type:"application/json"}));
+ a.download="libreta-"+hoyISO()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+};
+$("rotar").onclick=async()=>{
+ const pin=$("nueva").value.trim(),hint=$("pista").value.trim(),out=$("mensaje");
+ if(pin.length<8||pin!==$("repetir").value.trim()) return out.textContent="Escribe dos veces la misma clave de al menos 8 caracteres.";
+ if(hint.toLowerCase().includes(pin.toLowerCase())) return out.textContent="No incluyas la clave en la pista.";
+ if(!localStorage.getItem(K_CRED)) return out.textContent="Activa primero la huella o Face ID en Ajustes.";
+ $("rotar").disabled=true;
+ try{
+   await verificarBiometria();
+   await acceso("rotate",{room:refDoc.id,pin});
+   $("nueva").value=$("repetir").value="";
+   out.textContent="Clave actualizada. Compártela en privado. Los celulares vinculados conservan el acceso.";
+   try{localStorage.setItem(hintKey(refDoc.id),hint)}catch{out.textContent+=" No se pudo guardar la pista."}
+ }catch(e){out.textContent=e.message}
+ finally{$("rotar").disabled=false}
+};
 function aplicarRemoto(remoto) {
+  revision=remoto.revision||0;
   estado = {
     monto: typeof remoto.monto === "number" ? remoto.monto : estado.monto,
     tasa: typeof remoto.tasa === "number" ? remoto.tasa : estado.tasa,
@@ -527,6 +574,7 @@ async function flujoInicial() {
   }
   if (localStorage.getItem(K_CRED)) {
     mostrarSolo("pantallaBloqueo");
+    const pista=localStorage.getItem(hintKey(hash)); if(pista) $("errorBloqueo").textContent="Pista: "+pista;
   } else {
     ocultarPantallas();
     await conectarFirebase(hash);
@@ -534,24 +582,24 @@ async function flujoInicial() {
 }
 
 // Pantalla 1: conectar con la clave
-$("btnConectar").addEventListener("click", async () => {
-  const clave = $("inputClave").value.trim();
-  if (clave.length < 8) {
-    $("errorClave").textContent = "La clave debe tener mínimo 8 caracteres.";
-    return;
-  }
-  $("errorClave").textContent = "";
-  const hash = await sha256Hex(clave);
-  localStorage.setItem(K_HASH, hash);
-  $("inputClave").value = "";
-  if (bioDisponible()) {
-    mostrarSolo("pantallaOfrecerBio");
-  } else {
-    ocultarPantallas();
-  }
-  await conectarFirebase(hash);
-  actualizarBtnAjusteBio();
-});
+async function vincular(op){
+ const pin=$("inputClave").value.trim();
+ if(pin.length<8) return $("errorClave").textContent="Mínimo 8 caracteres.";
+ if(op==="create"&&!confirm("¿Crear una libreta vacía para una deuda nueva?")) return;
+ $("crear").disabled=$("btnConectar").disabled=true;
+ try{
+   const info=await acceso(op,{pin,date:hoyISO()});
+   if(localStorage.getItem(K_HASH)&&localStorage.getItem(K_HASH)!==info.room) throw Error("Este celular ya guarda otra libreta.");
+   localStorage.setItem(K_HASH,info.room);
+   $("inputClave").value="";
+   await conectarFirebase(info.room,info);
+   if(bioDisponible()&&!localStorage.getItem(K_CRED)) mostrarSolo("pantallaOfrecerBio");else ocultarPantallas();
+   actualizarBtnAjusteBio();
+ }catch(e){$("errorClave").textContent=e.message}
+ finally{$("crear").disabled=$("btnConectar").disabled=false}
+}
+$("btnConectar").onclick=()=>vincular("join");
+$("crear").onclick=()=>vincular("create");
 
 // Pantalla 2: activar o saltar biometría
 $("btnActivarBio").addEventListener("click", async () => {
@@ -585,8 +633,10 @@ $("btnUsarClave").addEventListener("click", () => {
 });
 $("inputClaveDesbloqueo").addEventListener("keydown", async (e) => {
   if (e.key !== "Enter") return;
-  const hash = await sha256Hex($("inputClaveDesbloqueo").value.trim());
-  if (hash === localStorage.getItem(K_HASH)) {
+  const hash=localStorage.getItem(K_HASH);
+  let info;
+  try{info=await acceso("join",{pin:$("inputClaveDesbloqueo").value.trim()})}catch{}
+  if(info?.room===hash){
     $("inputClaveDesbloqueo").value = "";
     $("errorBloqueo").textContent = "";
     ocultarPantallas();
@@ -611,6 +661,7 @@ function actualizarBtnAjusteBio() {
 }
 $("btnAjusteBio").addEventListener("click", async () => {
   if (localStorage.getItem(K_CRED)) {
+    try{await verificarBiometria()}catch{return}
     localStorage.removeItem(K_CRED);
   } else {
     try { await registrarBiometria(); }
@@ -618,8 +669,10 @@ $("btnAjusteBio").addEventListener("click", async () => {
   }
   actualizarBtnAjusteBio();
 });
-$("btnCambiarClave").addEventListener("click", () => {
-  if (confirm("¿Desconectar esta libreta de este celular? Los datos en la nube NO se borran; podrás volver a entrar con la misma clave.")) {
+$("btnCambiarClave").addEventListener("click", async () => {
+  if (confirm("¿Desconectar esta libreta de este celular? Los datos en la nube NO se borran; podrás volver a entrar con la clave vigente.")) {
+    if(pendiente) return alert("Hay cambios pendientes.");
+    try{await acceso("leave",{room:refDoc.id})}catch(e){return alert(e.message)}
     localStorage.removeItem(K_HASH);
     localStorage.removeItem(K_CRED);
     localStorage.removeItem(K_DATOS);
@@ -747,6 +800,7 @@ cargarLocal();
 llenarInputs();
 $("nuevaFecha").value = hoyISO();
 render();
+bloquearEdicion(true);
 actualizarBtnAjusteBio();
 flujoInicial();
 

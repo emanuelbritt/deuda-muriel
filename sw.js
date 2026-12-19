@@ -1,40 +1,36 @@
-// Service Worker — Libreta de Préstamo
-// Permite instalar la app como PWA y usarla sin conexión.
-const CACHE = "prestamo-v2";
-const ARCHIVOS = [
-  "./",
-  "./index.html",
-  "./manifest.json",
-  "./icon.png",
-  "./icon-192.png",
-  "./icon-512.png",
-  "./favicon.png"
-];
-
-self.addEventListener("install", (e) => {
-  e.waitUntil(
-    caches.open(CACHE).then((c) => c.addAll(ARCHIVOS)).then(() => self.skipWaiting())
-  );
-});
-
-self.addEventListener("activate", (e) => {
-  e.waitUntil(
-    caches.keys().then((claves) =>
-      Promise.all(claves.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
-});
-
-// Estrategia: red primero y, si no hay internet, se sirve desde caché
-self.addEventListener("fetch", (e) => {
-  if (e.request.method !== "GET") return;
-  e.respondWith(
-    fetch(e.request)
-      .then((resp) => {
-        const copia = resp.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copia));
-        return resp;
-      })
-      .catch(() => caches.match(e.request).then((r) => r || caches.match("./index.html")))
-  );
+// Deuda Muriel. Solo guarda los archivos de la interfaz de esta aplicación.
+const root = self.registration.scope;
+const cacheName = 'deuda-muriel-v3-' + root;
+const url = path => new URL(path, root).href;
+const page = url('index.html');
+const assets = ['manifest.json','icon.png','icon-192.png','icon-512.png','favicon.png'].map(url);
+self.addEventListener('install', event => event.waitUntil((async () => {
+  const cache = await caches.open(cacheName);
+  const response = await fetch(page, {cache:'no-store'});
+  if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) throw Error('HTML no disponible');
+  await cache.put(page,response);
+  await Promise.allSettled(assets.map(path => cache.add(new Request(path,{cache:'reload'}))));
+  await self.skipWaiting();
+})()));
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', event => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const target = new URL(req.url);
+  target.search = '';
+  const html = target.href === root || target.href === page;
+  if (!html && !assets.includes(target.href)) return;
+  const key = html ? page : target.href;
+  event.respondWith((async () => {
+    let response;
+    try {
+      response = await fetch(req,{cache:'no-store'});
+    } catch {}
+    if (response?.ok && !response.redirected && (!html || response.headers.get('content-type')?.includes('text/html'))) {
+      try { await (await caches.open(cacheName)).put(key,response.clone()); } catch {}
+      return response;
+    }
+    const saved = await caches.match(key,{cacheName}).catch(()=>null);
+    return saved || response || Response.error();
+  })());
 });
